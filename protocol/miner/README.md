@@ -119,6 +119,11 @@ most two miners there before block 3,500 and three after.
   attempts in a row fail (and again when mining recovers), or a model switch
   is near or reached.
 - `--gpu n` pins the miner to one GPU by its `nvidia-smi` index.
+- An attempt whose proof producer fails is reported as `producer-error`, with
+  the last line of its log, not as an ordinary miss (`no-eligible-proof`).
+  When the GPU cannot run the model (CUDA does not start, which some rented
+  hosts do even though `nvidia-smi` shows the card), the note says so: move to
+  another machine, this one cannot mine.
 
 The miner tells the gateway its version in its User-Agent. The gateway
 publishes only how many miners ran each version in the last day

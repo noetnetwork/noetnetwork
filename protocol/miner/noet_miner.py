@@ -43,7 +43,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-VERSION = '0.2.1'
+VERSION = '0.2.2'
 HERE = Path(__file__).resolve().parent
 MODEL = 'Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca'
 GGUF_SHA256 = '8fa11f4d815167c4f6e3c91b25aebde25d8346a8f11228e744016592532b0700'
@@ -109,7 +109,33 @@ OUTCOME_NOTES = {
     'red': 'The verifier rejected the block; see this attempt\'s folder.',
     'amber': 'The verifier could not decide on the block; see this attempt\'s folder.',
     'timeout': 'No verdict within 15 minutes; check the block in the explorer.',
+    'producer-error': 'The proof producer failed before it could finish; see this attempt\'s producer.log.',
 }
+# A producer failure whose log names the GPU: the model could not run on it.
+GPU_FAILURES = ('failed to initialize CUDA', 'requires all model layers on the GPU', 'no CUDA-capable device',
+                'CUDA error')
+GPU_NOTE = ('The GPU could not run the model (CUDA did not start on this machine). '
+            'Restart the machine, or move to another one; this host cannot mine.')
+
+
+def producer_error(folder, exit_code, timed_out):
+    """The last line of a failed producer's log, or None when it ran normally.
+    The producer exits 1 both for an ordinary miss ("No eligible evidence") and
+    for a real failure; only the log tells them apart. 17 Nov 2026: a host whose
+    CUDA could not start logged 205 failed attempts as ordinary misses."""
+    if exit_code in (0, None) or timed_out:
+        return None
+    try:
+        with (folder / 'producer.log').open('rb') as log:
+            log.seek(0, os.SEEK_END)
+            log.seek(max(0, log.tell() - 8000))
+            tail = log.read().decode('utf-8', 'replace')
+    except OSError:
+        tail = ''
+    if 'No eligible evidence' in tail:
+        return None
+    lines = [line.strip() for line in tail.splitlines() if line.strip()]
+    return (lines[-1] if lines else f'exit {exit_code}')[:300]
 
 
 def network_model(network, height):
@@ -434,6 +460,14 @@ def attempt(gateway, network, info, address, paths, out, number, flash_attention
             producer.wait(timeout=10)
     result['producerExit'] = producer.returncode
     result['producerSeconds'] = round(time.monotonic() - started, 1)
+    error = producer_error(folder, producer.returncode, result.get('producerTimeout'))
+    if error:
+        result['producerError'] = error
+        try:
+            engine_log = (folder / 'generation' / 'engine.log').read_text('utf-8', 'replace')[-20000:]
+        except OSError:
+            engine_log = ''
+        result['gpuFailure'] = any(mark in error or mark in engine_log for mark in GPU_FAILURES)
     if task is not None:
         result['task'] = answer_task(gateway, job, lease, task, folder)
     for proof in sorted((folder / 'generation/proofs').glob(f'{job["req_id"]}_*.bin')):
@@ -456,7 +490,8 @@ def attempt(gateway, network, info, address, paths, out, number, flash_attention
             result['block'], result['acceptedHeight'] = submitted['block_hash'], verdict.get('height')
         break
     if 'outcome' not in result:
-        result['outcome'] = 'no-eligible-proof'
+        result['outcome'] = 'producer-error' if result.get('producerError') and not result['submissions'] \
+            else 'no-eligible-proof'
         # Free the gateway slot now rather than when the lease expires.
         try:
             gateway.release(job['req_id'], lease['lease'])
@@ -595,7 +630,10 @@ VERDICT_WAIT = 15
 
 
 def producer_failed(outcome):
-    """The proof producer failed at once, before running the model, and produced nothing."""
+    """The proof producer failed and produced nothing: at once (a broken setup), or
+    later with a log that is not an ordinary miss (a GPU that cannot run the model)."""
+    if outcome.get('outcome') == 'producer-error':
+        return True
     return (outcome.get('producerExit') not in (0, None) and not outcome.get('producerTimeout')
             and not outcome.get('submissions')
             and outcome.get('producerSeconds', 0) < FAST_FAILURE_SECONDS)
@@ -718,7 +756,7 @@ const rows=(head,list)=>"<tr>"+head.map(h=>"<th>"+h+"</th>").join("")+"</tr>"+li
 async function tick(){try{const s=await (await fetch("status.json",{cache:"no-store"})).json();
 document.getElementById("who").innerHTML="Version "+esc(s.version)+" on "+esc(s.network)+", paying <a href=\"https://www.noet.network/#explorer/address/"+encodeURIComponent(s.address)+"\">"+esc(s.address)+"</a>";
 const h=Math.floor(s.uptimeSeconds/3600),m=Math.floor(s.uptimeSeconds%3600/60),o=s.outcomes;
-document.getElementById("tiles").innerHTML=[["Blocks found",s.blocksFound],["Attempts",s.attempts],["No proof",o["no-eligible-proof"]||0],["Stale",o.stale||0],["Rejected",(o.red||0)+(o.amber||0)],["Running",h+" h "+m+" min"]].map(([k,v])=>"<div class=tile><b>"+esc(v)+"</b><span>"+k+"</span></div>").join("");
+document.getElementById("tiles").innerHTML=[["Blocks found",s.blocksFound],["Attempts",s.attempts],["No proof",o["no-eligible-proof"]||0],["Stale",o.stale||0],["Errors",o["producer-error"]||0],["Rejected",(o.red||0)+(o.amber||0)],["Running",h+" h "+m+" min"]].map(([k,v])=>"<div class=tile><b>"+esc(v)+"</b><span>"+k+"</span></div>").join("");
 document.getElementById("gpus").innerHTML=s.gpus?rows(["GPU","Temperature","Use","Memory","Power"],s.gpus.map(g=>"<tr><td>"+esc(g.index+" "+g.name)+"</td><td>"+esc(g.temperatureC)+" C</td><td>"+esc(g.utilizationPercent)+"%</td><td>"+esc(g.memoryUsedMiB)+" / "+esc(g.memoryMiB)+" MiB</td><td>"+esc(g.powerW)+" W</td></tr>")):"<tr><td>nvidia-smi is not available</td></tr>";
 document.getElementById("attempts").innerHTML=s.recentAttempts.length?rows(["Time","Attempt","Height","Outcome","Note"],s.recentAttempts.map(a=>"<tr><td>"+time(a.at)+"</td><td>"+esc(a.attempt)+"</td><td>"+esc(a.height)+"</td><td class=\""+esc(a.outcome)+"\">"+esc(a.outcome)+"</td><td>"+esc(a.note)+"</td></tr>")):"<tr><td>No attempt has finished yet. The first takes about a minute.</td></tr>";
 document.getElementById("events").innerHTML=s.events.length?rows(["Time","Event"],s.events.map(e=>"<tr><td>"+time(e.at)+"</td><td>"+esc(e.event||e.error||("gateway "+e.gateway))+": "+esc(e.detail)+"</td></tr>")):"<tr><td>Nothing to report.</td></tr>";
@@ -912,7 +950,9 @@ def main(argv=None):
             emit({'attempt': number, 'height': outcome['height'], 'outcome': outcome['outcome'],
                   **({'rewardAddress': paying} if len(addresses) > 1 else {}),
                   'block': outcome.get('block'), 'blocksFound': found,
-                  'task': outcome.get('task'), 'note': OUTCOME_NOTES.get(outcome['outcome'])})
+                  'task': outcome.get('task'),
+                  'note': GPU_NOTE if outcome.get('gpuFailure') else OUTCOME_NOTES.get(outcome['outcome']),
+                  **({'producerError': outcome['producerError']} if outcome.get('producerError') else {})})
             notice = switch_notice(network, models, outcome['height'])
             if notice and (noticed is None or outcome['height'] - noticed >= 50):
                 noticed = outcome['height']
@@ -922,8 +962,9 @@ def main(argv=None):
                 # spend the gateway's hourly leases within a minute.
                 failures += 1
                 delay = backoff(failures, 0)
+                cause = GPU_NOTE if outcome.get('gpuFailure') else outcome.get('producerError') or 'the producer exited at once'
                 emit({'attempt': number, 'event': 'producer-failed',
-                      'detail': f'see {args.out}/attempt-{number:06d}/producer.log', 'retryIn': delay})
+                      'detail': f'{cause} (see {args.out}/attempt-{number:06d}/producer.log)', 'retryIn': delay})
                 wait(delay, stopping)
             else:
                 failures = 0

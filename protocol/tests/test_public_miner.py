@@ -197,7 +197,7 @@ class PublicMinerTests(unittest.TestCase):
         self.assertIsNone(noet_miner.switch_notice(switched, small, 3500))
         self.assertIsNone(noet_miner.switch_notice(NETWORK, small, 3488))
         self.assertEqual(set(noet_miner.OUTCOME_NOTES), {'green', 'no-eligible-proof', 'stale', 'red', 'amber',
-                                                         'timeout'})
+                                                         'timeout', 'producer-error'})
 
     def test_attempts_continue_after_the_highest_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -525,6 +525,28 @@ class ProducerFailureTests(unittest.TestCase):
         self.assertFalse(failed({'producerExit': 1, 'producerSeconds': 0.1, 'submissions': [{'response': {}}]}))
         self.assertEqual(noet_miner.backoff(1, 0), 15)
         self.assertEqual(noet_miner.backoff(9, 0), 300)
+
+    def test_a_gpu_that_cannot_run_cuda_is_an_error_not_a_miss(self):
+        # 17 Nov 2026: a community RTX A6000 (driver 580.95, cuInit 999) logged 205
+        # attempts as no-eligible-proof; each failed after ~7 s with this traceback.
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            (folder / 'producer.log').write_text(
+                'Traceback (most recent call last):\n  File "generate.py", line 83\n'
+                'RuntimeError: GPU acceptance requires all model layers on the GPU\n')
+            error = noet_miner.producer_error(folder, 1, False)
+            self.assertEqual(error, 'RuntimeError: GPU acceptance requires all model layers on the GPU')
+            self.assertTrue(any(mark in error for mark in noet_miner.GPU_FAILURES))
+            self.assertTrue(noet_miner.producer_failed({'outcome': 'producer-error', 'producerExit': 1,
+                                                        'producerSeconds': 7.2, 'submissions': []}))
+            self.assertIn('producer-error', noet_miner.OUTCOME_NOTES)
+            # An ordinary miss also exits 1, after the model ran: not an error.
+            (folder / 'producer.log').write_text('ValueError: No eligible evidence, or unexpected legacy '
+                                                 'evidence count; inspect sampler.log\n')
+            self.assertIsNone(noet_miner.producer_error(folder, 1, False))
+            self.assertIsNone(noet_miner.producer_error(folder, 0, False))
+            self.assertIsNone(noet_miner.producer_error(folder, -9, True))
 
 class SettleTests(unittest.TestCase):
     class Gateway:

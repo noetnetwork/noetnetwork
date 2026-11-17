@@ -114,6 +114,20 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn('2 blocks replaced from height 10 (depth 2)', found[0])
         self.assertEqual(reorgs.update(forked), [])
+        self.assertEqual(reorgs.single, 0)
+
+    def test_one_replaced_block_is_counted_not_alerted(self):
+        # 13 Nov: a newest block replaced every 20 to 30 minutes, two messages each.
+        reorgs = monitor.Reorgs()
+        chain = [{'height': h, 'hash': f'a{h}'} for h in range(10, 5, -1)]
+        reorgs.update(chain)
+        swapped = [{'height': 11, 'hash': 'b11'}, {'height': 10, 'hash': 'b10'}] + chain[1:]
+        self.assertEqual(reorgs.update(swapped), [])
+        self.assertEqual(reorgs.single, 1)
+        self.assertEqual(reorgs.update(swapped), [])
+        self.assertEqual(reorgs.single, 1)
+        self.assertIn('3 one-block reorganisations', monitor.reorg_text(3))
+        self.assertIn('1 one-block reorganisation since', monitor.reorg_text(1))
 
     def test_certificate_warning_turns_urgent(self):
         healthy = {'ok': True, 'height': 10, 'lastBlockAgeSeconds': 300}

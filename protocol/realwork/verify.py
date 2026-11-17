@@ -7,6 +7,9 @@ Only computed verdicts are returned; exceptions and incomplete evidence abstain.
 Requests are taken best first, not in arrival order (see Pending): a reader
 thread keeps the socket drained while a replay runs, so the newest candidate
 never waits behind re-sent requests for heights the chain has already passed.
+A block is replayed before any block built on it, and a rival of a block this
+verifier has answered GREEN is not replayed: the first block verified at a
+height keeps it.
 """
 import argparse
 from collections import OrderedDict, deque
@@ -15,6 +18,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import struct
 import threading
 import time
 
@@ -33,6 +37,56 @@ def native_height(height):
     return type(height) is int and 1 <= height < 2 ** 31
 
 
+def _table_field(raw, table, index):
+    """Where field `index` of the FlatBuffers table at `table` starts, or None if absent."""
+    vtable = table - struct.unpack_from('<i', raw, table)[0]
+    slot = 4 + 2 * index
+    if slot >= struct.unpack_from('<H', raw, vtable)[0]:
+        return None
+    offset = struct.unpack_from('<H', raw, vtable + slot)[0]
+    return table + offset if offset else None
+
+
+def block_link(raw):
+    """(block hash, parent hash) of a native BlockValidation request, as the
+    explorer shows them, or (None, None) when the request does not carry them.
+
+    Read straight from the FlatBuffer (validation.fbs: ValidationRequest field
+    2 is the union type, 3 the BlockValidation; its fields 0-8 are version,
+    hash, prev_block_hash, merkle_root, timestamp, bits, nonce, pow_blob_hash,
+    adjusted_bits). The block hash is the node's CBlockHeader::GetHash: double
+    SHA-256 over version, parent, merkle root, time, adjusted bits, nonce, bits
+    and the proof hash. A wrong hash only means no block is found to be another
+    one's parent or rival, and the queue keeps its height order."""
+    try:
+        u32 = lambda pos: struct.unpack_from('<I', raw, pos)[0]
+
+        def vector(pos, size=32):
+            start = pos + u32(pos)
+            data = bytes(raw[start + 4:start + 4 + u32(start)])
+            if len(data) != size:
+                raise ValueError('hash size')
+            return data
+
+        def number(pos, fmt='<I'):
+            return 0 if pos is None else struct.unpack_from(fmt, raw, pos)[0]
+
+        root = u32(0)
+        if number(_table_field(raw, root, 2), '<B') != 1:
+            return None, None
+        at = _table_field(raw, root, 3)
+        block = at + u32(at)
+        field = lambda index: _table_field(raw, block, index)
+        prev = vector(field(2))
+        header = (struct.pack('<i', number(field(0), '<i')) + prev + vector(field(3)) +
+                  struct.pack('<IIII', number(field(4)), number(field(8)), number(field(6)), number(field(5))) +
+                  vector(field(7)))
+        digest = hashlib.sha256(hashlib.sha256(header).digest()).digest()
+        return digest[::-1].hex(), prev[::-1].hex()
+    except (struct.error, TypeError, ValueError, IndexError):
+        return None, None
+
+
 class Pending:
     """The requests waiting for this verifier, best first.
 
@@ -45,9 +99,19 @@ class Pending:
       1. heights above the highest block this verifier has answered GREEN
          (a candidate at or below it can no longer extend the chain), before
          heights at or below it;
-      2. the highest height first;
-      3. Quick before Full at the same height (about 20 s against 220 s);
-      4. arrival order.
+      2. a block before a block built on it (its parent waiting here too);
+      3. the highest height first;
+      4. Quick before Full at the same height (about 20 s against 220 s);
+      5. arrival order.
+
+    A rival of a block answered GREEN (another block at that height), and any
+    block built on such a rival, is not replayed: it stays here unanswered,
+    worst of all, until the limit lets it go. The node treats it as no answer
+    yet. Before 13 Nov it was replayed when nothing better waited; with the
+    block above it (mined on it while both rivals waited) it then outweighed
+    the block verified first, and the node replaced a GREEN tip, about every
+    20 to 30 minutes. Now the first block verified at a height keeps it, as
+    the node's tie-break (verified first) already says for equal work.
 
     Nothing gets a different verdict: the order only decides what is replayed
     next. A request already waiting is not queued twice (the node's re-send is
@@ -58,26 +122,60 @@ class Pending:
     and can delay, never stop, the candidate behind it.
     """
 
-    def __init__(self, limit=256):
-        self.limit = limit
+    def __init__(self, limit=256, remember=4096):
+        self.limit, self.remember = limit, remember
         self.items = {}
         self.seq = 0
         self.green = 0
+        # height -> the first block hash answered GREEN there; block hashes found to be rivals.
+        self.green_at = OrderedDict()
+        self.rivals = OrderedDict()
+        self._waiting = set()
 
     def __len__(self):
         return len(self.items)
 
+    def _rival(self, entry):
+        block = entry.get('block')
+        if block is None:
+            return False
+        if block in self.rivals or entry.get('prev') in self.rivals:
+            return True
+        first = self.green_at.get(entry['height'])
+        return first is not None and first != block
+
+    def _mark(self):
+        """Find the rivals among the waiting requests, also a rival's child, grandchild..."""
+        changed = True
+        while changed:
+            changed = False
+            for entry in self.items.values():
+                if entry.get('block') is not None and entry['block'] not in self.rivals and self._rival(entry):
+                    self.rivals[entry['block']] = True
+                    changed = True
+        while len(self.rivals) > self.remember:
+            self.rivals.popitem(last=False)
+
     def rank(self, entry):
         height = entry['height'] if type(entry['height']) is int else 0
-        return (height <= self.green, -height, entry['kind'] == 2, entry['seq'])
+        rival = entry.get('block') is not None and entry['block'] in self.rivals
+        waits = entry.get('prev') is not None and entry['prev'] in self._waiting
+        return (rival, height <= self.green, waits, -height, entry['kind'] == 2, entry['seq'])
 
-    def add(self, sha, raw, height, kind, now):
+    def _order(self):
+        """Prepare rank(): the blocks waiting here, whose children wait behind them."""
+        self._mark()
+        self._waiting = {e['block'] for e in self.items.values() if e.get('block') is not None}
+
+    def add(self, sha, raw, height, kind, now, block=None, prev=None):
         """Queue one request. Returns 'duplicate', or the entries let go (the
         new one included, when it ranks worst)."""
         if sha in self.items:
             return 'duplicate'
-        self.items[sha] = {'sha': sha, 'raw': raw, 'height': height, 'kind': kind, 'seq': self.seq, 'arrived': now}
+        self.items[sha] = {'sha': sha, 'raw': raw, 'height': height, 'kind': kind, 'seq': self.seq, 'arrived': now,
+                           'block': block, 'prev': prev}
         self.seq += 1
+        self._order()
         dropped = []
         while len(self.items) > self.limit:
             worst = max(self.items.values(), key=self.rank)
@@ -85,13 +183,20 @@ class Pending:
         return dropped
 
     def pop(self):
-        if not self.items:
+        """The best request to replay next, or None when nothing (but rivals) waits."""
+        self._order()
+        best = min(self.items.values(), key=self.rank, default=None)
+        if best is None or self.rank(best)[0]:
             return None
-        return self.items.pop(min(self.items.values(), key=self.rank)['sha'])
+        return self.items.pop(best['sha'])
 
-    def answered(self, height, kind, verdict):
+    def answered(self, height, kind, verdict, block=None):
         if kind == 2 and verdict == 'GREEN' and type(height) is int:
             self.green = max(self.green, height)
+            if block is not None and height not in self.green_at:
+                self.green_at[height] = block
+                while len(self.green_at) > self.remember:
+                    self.green_at.popitem(last=False)
 
 
 def request_fields(raw, unpack, block_fields):
@@ -180,8 +285,12 @@ def run(output, deadline_seconds, capture_detector=False):
             if sha in completed:
                 handle(raw,{'queuedSeconds':time.monotonic()-at,'queueDepth':len(pending)});continue
             height,kind=request_fields(raw,pfunpack.unpack_validation_request,read_block_validation_fields)
-            dropped=pending.add(sha,raw,height,kind,at)
+            block,prev=block_link(raw)
+            dropped=pending.add(sha,raw,height,kind,at,block,prev)
             if dropped!='duplicate':
+                if block in pending.rivals:
+                    note(event='rival',envelopeSha256=sha,height=height,kind=kind,block=block,prev=prev,
+                         greenHere=pending.green_at.get(height))
                 for entry in dropped:
                     note(event='dropped',envelopeSha256=entry['sha'],height=entry['height'],kind=entry['kind'],
                          waitedSeconds=round(time.monotonic()-entry['arrived'],1),green=pending.green)
@@ -287,7 +396,7 @@ def run(output, deadline_seconds, capture_detector=False):
                 arrived.wait(1.0);arrived.clear();continue
             result=handle(entry['raw'],{'queuedSeconds':time.monotonic()-entry['arrived'],'queueDepth':len(pending),
                                         'queueGreenHeight':pending.green})
-            pending.answered(result.get('height'),result.get('requestType'),result.get('fullVerdict'))
+            pending.answered(result.get('height'),result.get('requestType'),result.get('fullVerdict'),entry.get('block'))
     finally:
         stop.set();reader.join(5)
         detector_gate.runtime().close()

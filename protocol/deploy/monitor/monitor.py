@@ -13,7 +13,8 @@ hours (daily for credit), and recovery is announced once.
 The Telegram bot also answers: /status (chain, verifier, GPU pod now) in any
 approved chat. The owner adds it to a group to approve that group; anyone else
 who adds it or sends /start waits for the owner's /approve. Reorganisation
-alerts go to the owner's chats only. Every morning at 08:00 Dutch time (CET,
+alerts (two blocks or more) go to the owner's chats only, and so does a morning
+count of the one-block ones. Every morning at 08:00 Dutch time (CET,
 CEST in summer) every approved chat gets a short summary: health, blocks since
 the last summary (ours and outside), the verifier, GPU credit, open alerts.
 
@@ -29,7 +30,9 @@ Configuration (environment; secrets as Fly secrets):
   NOET_MONITOR_POD       Runpod pod ID of the mainnet verifier (with RUNPOD_API_KEY;
                          a read-only key is enough)
   NOET_MONITOR_BLOCKS    a public blocks list (default https://www.noet.network/api/chain/blocks):
-                         alert when a block the monitor has seen is replaced (a reorganisation)
+                         alert when two or more blocks the monitor has seen are replaced at
+                         once (a reorganisation); one replaced block is counted for the
+                         owner's morning line instead
   NOET_MONITOR_SWITCH_HEIGHT  mainnet's model switch height (mainnet/network.json):
                          a daily reminder in the three days before it, until
   NOET_MONITOR_SWITCH_READY=1 says a verifier with the new model serves first
@@ -161,10 +164,14 @@ def switch_problems(health, switch_height, ready):
 
 
 class Reorgs:
-    """Remembers the hash at each recent height and reports when one changes."""
+    """Remembers the hash at each recent height and reports when one changes.
+
+    One replaced block is only counted (`single`, for the morning summary): on
+    13 Nov they came every 20 to 30 minutes, two messages each, and buried the
+    alerts that matter. Two or more replaced blocks at once alert."""
 
     def __init__(self, keep=200):
-        self.keep, self.seen = keep, {}
+        self.keep, self.seen, self.single = keep, {}, 0
 
     def update(self, blocks):
         """Problems from one blocks list (newest first); None = unreachable, never an alert."""
@@ -173,7 +180,9 @@ class Reorgs:
         found = []
         tip = max(b['height'] for b in blocks)
         replaced = [b['height'] for b in blocks if self.seen.get(b['height'], b['hash']) != b['hash']]
-        if replaced:
+        if len(replaced) == 1:
+            self.single += 1
+        elif replaced:
             depth = tip - min(replaced) + 1
             found.append(f'reorganisation: {len(replaced)} block{"s" if len(replaced) > 1 else ""} replaced '
                          f'from height {min(replaced):,} (depth {depth}); check the explorer and the verifier')
@@ -299,6 +308,12 @@ class Morning:
                 os.replace(self.path + '.tmp', self.path)
             except OSError as error:
                 log(event='morning-save-failed', type=type(error).__name__)
+
+
+def reorg_text(count):
+    """The owner's morning line for the one-block reorganisations since the last summary."""
+    return (f'\U0001F501 NOET chain: {count} one-block reorganisation{"s" if count != 1 else ""} '
+            'since the last morning update (each replaced the newest block; not alerted one by one)')
 
 
 def morning_text(now, health, found, producers, snapshot, ours, account, alerts):
@@ -781,6 +796,11 @@ def main():
         # A reorganisation is reported once: the next list shows the new chain as seen.
         reorg_watch.failing = 1
         checks.append((reorg_watch, reorgs.update(fetch_blocks(blocks_url))))
+        if reorgs.single:
+            # Counted for the morning summary, kept on the volume across a restart.
+            morning.state['reorgs'] = morning.state.get('reorgs', 0) + reorgs.single
+            reorgs.single = 0
+            morning.keep(time.time(), None)
         if gateway:
             open_alert = verdict_watch.last if verdict_watch.alerted_at is not None else None
             checks.append((verdict_watch, verdict_problems(fetch(gateway, path='/mining/info'), verdict_limit,
@@ -804,6 +824,11 @@ def main():
             text = morning_text(now, mainnet, found, producers, morning.state.get('snapshot'), ours,
                                 account if key and pod else None, alerts)
             log(event='morning', channels=send(text, bot=bot, email=False), ours=len(ours))
+            if morning.state.get('reorgs'):
+                # Like the reorganisation alerts, the count goes to the owner only.
+                log(event='morning-reorgs', count=morning.state['reorgs'],
+                    channels=send(reorg_text(morning.state['reorgs']), bot=bot, owner_only=True))
+            morning.state['reorgs'] = 0
             morning.keep(now, producers, sent=True)
         for watch, found in checks:
             alert = watch.update(found)
